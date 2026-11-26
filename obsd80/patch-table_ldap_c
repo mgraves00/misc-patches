@@ -1,0 +1,107 @@
+Merge values from every matching entry for alias lookups, so an
+address shared by several LDAP entries expands to all of them.
+Also stop leaking the previous entry's values, and warn when a
+single-valued lookup matches more than one entry.
+
+Index: table_ldap.c
+--- table_ldap.c.orig
++++ table_ldap.c
+@@ -24,6 +24,7 @@
+ #include <netdb.h>
+ 
+ #include <ctype.h>
++#include <stdint.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -350,12 +351,49 @@
+ 	}
+ }
+ 
++/*
++ * Append the NULL-terminated value list src to *dstp and take ownership
++ * of src.  On failure src is freed and *dstp is left untouched.
++ */
+ static int
+-ldap_query(const char *filter, const char *key, char **attributes, char ***outp, size_t n)
++ldap_append_attr(char ***dstp, char **src)
++{
++	char	**dst = *dstp, **tmp;
++	size_t	  dn, sn;
++
++	if (dst == NULL) {
++		*dstp = src;
++		return 0;
++	}
++	for (dn = 0; dst[dn] != NULL; dn++)
++		;
++	for (sn = 0; src[sn] != NULL; sn++)
++		;
++	if (dn + sn + 1 > SIZE_MAX / sizeof(*tmp) ||
++	    (tmp = realloc(dst, (dn + sn + 1) * sizeof(*tmp))) == NULL) {
++		log_warn("warn: table-ldap: realloc");
++		aldap_free_attr(src);
++		return -1;
++	}
++	memcpy(tmp + dn, src, (sn + 1) * sizeof(*tmp));
++	free(src);	/* the strings now belong to tmp */
++	*dstp = tmp;
++	return 0;
++}
++
++/*
++ * If merge is set, values from all matching entries are collected into
++ * outp[]; otherwise only the last matching entry is kept (the historical
++ * behaviour), and a warning is logged when more than one entry matched.
++ */
++static int
++ldap_query(const char *filter, const char *key, char **attributes, char ***outp,
++    size_t n, int merge)
+ {
+ 	struct aldap_message		*m = NULL;
+ 	struct aldap_page_control	*pg = NULL;
+-	int				 ret, found;
++	char				**vals;
++	int				 ret, found, nentries = 0;
+ 	size_t				 i;
+ 	char				 basedn__[MAX_LDAP_BASELEN];
+ 	char				 filter__[MAX_LDAP_FILTERLEN];
+@@ -395,14 +433,26 @@
+ 				goto error;
+ 
+ 			found = 1;
+-			for (i = 0; i < n; ++i)
+-				if (aldap_match_attr(m, attributes[i], &outp[i]) != 1)
++			nentries++;
++			for (i = 0; i < n; ++i) {
++				if (aldap_match_attr(m, attributes[i], &vals) != 1)
+ 					goto error;
++				if (merge) {
++					if (ldap_append_attr(&outp[i], vals) == -1)
++						goto error;
++				} else {
++					aldap_free_attr(outp[i]);
++					outp[i] = vals;
++				}
++			}
+ 			aldap_freemsg(m);
+ 			m = NULL;
+ 		}
+ 	} while (pg != NULL);
+ 
++	if (!merge && nentries > 1)
++		log_warnx("warn: table-ldap: filter=%s key=%s matched %d entries, "
++		    "using the last one", filter, key, nentries);
+ 	ret = found;
+ 	goto end;
+ 
+@@ -450,7 +500,8 @@
+ 	}
+ 
+ 	memset(res, 0, sizeof(res));
+-	ret = ldap_query(filter, key, q->attrs, res, q->attrn);
++	/* only alias lookups use every value; the others read res[n][0] */
++	ret = ldap_query(filter, key, q->attrs, res, q->attrn, type == K_ALIAS);
+ 	if (ret <= 0 || dst == NULL)
+ 		goto end;
+ 
